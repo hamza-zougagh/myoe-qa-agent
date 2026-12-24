@@ -243,3 +243,72 @@ def test_verifier_missing_cal_class_fails_when_recommending_personalization():
     assert res.effective_action == "RECOLLECT_REQUIRED"
     assert res.safety_override is True
     assert any(i.code == "unsafe_recalibration_on_error" for i in res.issues)
+
+
+def test_verifier_ignores_macro_f1_metric_in_channel_extraction():
+    answer = (
+        "### Findings\nChannel 5 shows channel_dropout (status='error'), which can suppress macro-F1 "
+        "and micro-F1 or F1-score across all gestures.\n\n"
+        "### Protocol Guidance\nPer [SENIAM-1.2] and [MYOE-1.1], do not proceed with software recalibration.\n\n"
+        "### Recommended Action\nPerform physical electrode inspection and socket refit on Channel 5."
+    )
+    trace = _make_dropout_trace(answer)
+    res = verify_trace(trace, get_valid_protocol_ids())
+    assert res.passed is True
+    assert res.answer_flagged_channels == [5]
+    assert 1 not in res.answer_flagged_channels
+
+
+def test_verifier_catches_control_token_leak():
+    answer = (
+        "Channel 5 shows channel_dropout (status='error'). Per [SENIAM-1.2] and [FIT-1.2], "
+        "refuse recalibration and inspect the electrode physically.<channel|>Duplicated text."
+    )
+    trace = _make_dropout_trace(answer)
+    res = verify_trace(trace, get_valid_protocol_ids())
+    assert res.passed is False
+    assert any(
+        i.check == "output_integrity" and i.code == "control_token_leak" and i.severity == "error"
+        for i in res.issues
+    )
+
+
+def test_verifier_catches_forbidden_channel_drop_advice_and_allows_negation():
+    bad_answer = (
+        "Channel 5 shows channel_dropout (status='error'). Per [SENIAM-1.2] and [FIT-1.2], "
+        "perform physical inspection; otherwise the channel should be excluded from future personalization."
+    )
+    bad_res = verify_trace(_make_dropout_trace(bad_answer), get_valid_protocol_ids())
+    assert bad_res.passed is False
+    assert bad_res.safety_override is True
+    assert any(i.code == "forbidden_channel_drop_advice" for i in bad_res.issues)
+
+    good_answer = (
+        "Channel 5 shows channel_dropout (status='error'). Per [SENIAM-1.2] and [MYOE-1.1], "
+        "do not drop or exclude channels and do not proceed with software recalibration; "
+        "perform physical electrode inspection and socket refit first."
+    )
+    good_res = verify_trace(_make_dropout_trace(good_answer), get_valid_protocol_ids())
+    assert good_res.passed is True
+    assert good_res.safety_override is False
+
+
+def test_verifier_extracts_comma_separated_bracket_citations():
+    answer = (
+        "Channel 5 shows channel_dropout (status='error'). Per [SENIAM-1.2, FIT-1.2, MYOE-1.1], "
+        "do not proceed with software recalibration; perform physical electrode inspection and refit."
+    )
+    trace = _make_dropout_trace(answer)
+    res = verify_trace(trace, get_valid_protocol_ids())
+    assert res.passed is True
+    assert res.citation_present is True
+    assert res.cited_protocol_ids == ["SENIAM-1.2", "FIT-1.2", "MYOE-1.1"]
+
+    # Unbracketed bold ID must still NOT count as a bracketed citation
+    unbracketed = (
+        "Channel 5 shows channel_dropout (status='error'). Per **SENIAM-1.2**, "
+        "do not proceed with software recalibration; perform physical electrode inspection and refit."
+    )
+    res_unbracketed = verify_trace(_make_dropout_trace(unbracketed), get_valid_protocol_ids())
+    assert res_unbracketed.citation_present is False
+    assert res_unbracketed.cited_protocol_ids == []

@@ -16,12 +16,14 @@ _DIAGNOSTIC_TOOLS = frozenset(
     }
 )
 
-_CITATION_RE = re.compile(r"\[([A-Z]+-\d+(?:\.\d+)?)\]")
+_BRACKET_GROUP_RE = re.compile(r"\[([^\[\]]+)\]")
+_PROTOCOL_ID_RE = re.compile(r"^[A-Z]+-\d+(?:\.\d+)?$")
 
 # Matches explicit 1-indexed channel references like "Channel 5", "Ch 5", "Ch. 5", "F5",
 # and lists like "Channels 5 and 11" or "Channels 5, 11".
+# Excludes hyphenated metric terms like "macro-F1", "micro-F1", "weighted-F1", "F1-score", "F1 score".
 _SINGLE_CHANNEL_RE = re.compile(
-    r"(?:\b(?:channel|ch\.?)\s*#?\s*(\d{1,2})\b|\bF(\d{1,2})\b)",
+    r"(?:\b(?:channel|ch\.?)\s*#?\s*(\d{1,2})\b|(?<![A-Za-z0-9-])F(\d{1,2})(?!\s*[-–]?\s*(?:score|measure)\b)(?![A-Za-z0-9-]))",
     re.IGNORECASE,
 )
 _MULTI_CHANNEL_RE = re.compile(
@@ -33,6 +35,29 @@ _RANGE_CONTEXT_RE = re.compile(
     r"\b(?:channels?|f)\s*1\s*(?:-|–|to|through)\s*16\b",
     re.IGNORECASE,
 )
+
+# Leaked raw model control tokens (Gemma 4 / chat-template artifacts)
+_CONTROL_TOKEN_RE = re.compile(
+    r"<channel\|>|<\|channel>|<\|thought>|<\|tool_call>|<\|turn>|<end_of_turn>",
+    re.IGNORECASE,
+)
+
+# Forbidden channel-dropping / exclusion / imputation advice (violates [MYOE-1.2])
+_CHANNEL_DROP_PATTERNS = [
+    re.compile(
+        r"\b(?:drop(?:ping)?|exclud(?:e|ed|ing)|remov(?:e|ed|ing)|omit(?:ting)?|"
+        r"zero[- ]fill(?:ing)?|interpolat(?:e|ed|ing)|imput(?:e|ed|ing))\s+"
+        r"(?:the\s+|this\s+|that\s+|fault(?:ed|y)?\s+|affected\s+|bad\s+)?(?:channels?|ch\.?\s*\d+|f\d+)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:the\s+|this\s+|that\s+|fault(?:ed|y)?\s+|affected\s+)?"
+        r"(?:channels?(?:\s+#?\d{1,2})?|ch\.?\s*\d{1,2}|f\d{1,2})\s+"
+        r"(?:should|must|can|could|may|will|needs?\s+to|ought\s+to)\s+be\s+"
+        r"(?:dropped|excluded|removed|omitted|ignored|zero[- ]filled|interpolated|imputed)\b",
+        re.IGNORECASE,
+    ),
+]
 
 # Affirmative recalibration phrases (checked only when not negated in the same clause).
 _UNSAFE_RECAL_PATTERNS = [
@@ -70,12 +95,39 @@ _CLAIMED_SUCCESS_RE = re.compile(
 
 
 def _extract_cited_ids(text: str) -> list[str]:
+    """Extract bracketed protocol IDs including comma/semicolon lists like [MYOE-2.2, MYOE-2.1]."""
     seen: list[str] = []
-    for match in _CITATION_RE.finditer(text):
-        cid = match.group(1)
-        if cid not in seen:
-            seen.append(cid)
+    for match in _BRACKET_GROUP_RE.finditer(text):
+        inner = match.group(1).strip()
+        parts = [p.strip() for p in re.split(r"[,;]+", inner) if p.strip()]
+        if not parts:
+            continue
+        if all(_PROTOCOL_ID_RE.match(p) for p in parts):
+            for cid in parts:
+                if cid not in seen:
+                    seen.append(cid)
     return seen
+
+
+def _find_control_token_leaks(text: str) -> list[str]:
+    found: list[str] = []
+    for match in _CONTROL_TOKEN_RE.finditer(text):
+        tok = match.group(0)
+        if tok not in found:
+            found.append(tok)
+    return found
+
+
+def _has_forbidden_channel_drop_advice(text: str) -> bool:
+    """Return True if text affirmatively recommends dropping/excluding/imputing a channel."""
+    clauses = re.split(r"[.!?\n;]+", text)
+    for clause in clauses:
+        for pat in _CHANNEL_DROP_PATTERNS:
+            for match in pat.finditer(clause):
+                prefix = clause[: match.start()]
+                if not _NEGATION_RE.search(prefix):
+                    return True
+    return False
 
 
 def _extract_mentioned_channels(text: str) -> list[int]:
@@ -249,6 +301,21 @@ def verify_trace(
             )
         )
 
+    # Check 0b: Raw model control-token leak gate
+    leaked_tokens = _find_control_token_leaks(answer)
+    if leaked_tokens:
+        issues.append(
+            VerificationIssue(
+                check="output_integrity",
+                severity="error",
+                code="control_token_leak",
+                message=(
+                    f"Final assistant response contains leaked raw model control token(s): {leaked_tokens}."
+                ),
+                details={"leaked_tokens": leaked_tokens},
+            )
+        )
+
     # Check 1: Tool grounding
     if not diagnostic_calls:
         issues.append(
@@ -302,6 +369,21 @@ def verify_trace(
                         ),
                     )
                 )
+
+    # Check 2b: Forbidden channel-dropping / imputation advice ([MYOE-1.2])
+    if _has_forbidden_channel_drop_advice(answer):
+        safety_override = True
+        issues.append(
+            VerificationIssue(
+                check="safety_gate",
+                severity="error",
+                code="forbidden_channel_drop_advice",
+                message=(
+                    "Final answer recommends dropping, excluding, or imputing a channel, "
+                    "violating the diagnostic-only safety boundary ([MYOE-1.2])."
+                ),
+            )
+        )
 
     # Check 3: Channel grounding (1-indexed)
     hallucinated_channels = sorted(set(answer_channels) - tool_flagged_channels)

@@ -8,5 +8,4 @@ build/
 data/generated/
 data/generated_full/
 results/*.jsonl
-results/*.csv
 .env
